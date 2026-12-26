@@ -1,0 +1,500 @@
+name: FusionTun Windows Build (x64-v2)
+
+# Manual-only Windows x64-v2 compile for the private FusionTun repository.
+#
+# Source layout on the runner:
+#   ${{ github.workspace }}/src  = unzipped FusionTun-src-<YYYYMMDD>.zip
+#                                  (zip root is the repository root; no .git history)
+#
+# Engine provenance note (see notes/18-workflow-checks.md):
+#   The source zip carries no git history, and this workflow's GITHUB_TOKEN cannot
+#   read the upstream GeorgeXie2333/usque-app Actions artifacts/attestations.
+#   Therefore the two engine "artifact restore" paths from the upstream build.yml
+#   (flutter_windows_release_engine.py restore and flutter_windows_engine_package.py
+#   restore) are intentionally omitted. This workflow goes straight down the
+#   "build the reviewed patched engine from pinned sources" branch (same steps as
+#   .github/workflows/flutter-engine.yml): verify-framework -> create-build-directory
+#   -> build_flutter_windows_engine.ps1 -RunTests, then verify-staged against the
+#   freshly built engine manifest. No verification gate is relaxed.
+#
+# Artifact contents:
+#   - compile-only application directory + SHA256SUMS.txt (unsigned)
+#   - VM-only test-signed MSI from tool/build_windows_local_validation.ps1
+#     (throwaway CurrentUser self-signed identity, removed in finally; not an
+#     official release and never written to the Windows Root store)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CMAKE_GENERATOR: Ninja
+  FLUTTER_COMMIT: 84fc5cbb223bc12f83d65b647ff8a56caf779ffd
+  FLUTTER_VERSION: 3.44.7
+
+jobs:
+  windows-build:
+    name: Windows x64-v2 compile
+    runs-on: windows-2025
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    env:
+      VARIANT: x64-v2
+      RUST_TARGET: x86_64-pc-windows-msvc
+      FLUTTER_ARCH: x64
+      WINTUN_ARCH: amd64
+      PE_ARCH: x64
+    steps:
+      - name: Download and extract FusionTun source zip from latest Release
+        id: download
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $srcDir = Join-Path $env:GITHUB_WORKSPACE "src"
+          $downloadDir = Join-Path $env:RUNNER_TEMP "fusiontun-src"
+          New-Item -ItemType Directory -Path $downloadDir -Force | Out-Null
+          New-Item -ItemType Directory -Path $srcDir -Force | Out-Null
+
+          gh release download --repo ${{ github.repository }} --pattern "FusionTun-src-*.zip" --dir $downloadDir
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download FusionTun-src-*.zip from the latest Release." }
+
+          $zip = Get-ChildItem -LiteralPath $downloadDir -Filter "FusionTun-src-*.zip" |
+            Sort-Object Name -Descending | Select-Object -First 1
+          if ($null -eq $zip) { throw "No FusionTun-src-*.zip was downloaded." }
+
+          Expand-Archive -LiteralPath $zip.FullName -DestinationPath $srcDir -Force
+
+          $commitFile = Join-Path $srcDir "SOURCE_COMMIT.txt"
+          if (-not (Test-Path -LiteralPath $commitFile -PathType Leaf)) {
+            throw "SOURCE_COMMIT.txt is missing from the source zip."
+          }
+          $sourceCommit = [IO.File]::ReadAllText($commitFile).Trim().Trim([char]0xFEFF).Trim().ToLower()
+          if ($sourceCommit -notmatch '^[0-9a-f]{40}$') {
+            throw "SOURCE_COMMIT.txt is not a 40-hex lowercase SHA: $sourceCommit"
+          }
+          $shortSha = $sourceCommit.Substring(0, 7)
+
+          $requiredPaths = @(
+            "tool/build_windows_rust_release.ps1",
+            "tool/build_windows_bootstrapper.ps1",
+            "tool/build_flutter_windows_engine.ps1",
+            "tool/flutter_windows_engine.py",
+            "tool/archive_flutter_symbols.py",
+            "tool/prepare_windows_plugin_junctions.ps1",
+            "tool/verify_pe_architecture.ps1",
+            "tool/check_openvpn_sources.py",
+            "Cargo.lock",
+            "apps/usque_gui/pubspec.yaml",
+            "apps/usque_gui/pubspec.lock",
+            "third_party/wintun-0.14.1/wintun/bin/amd64/wintun.dll",
+            "third_party/asio-1.30.2",
+            "third_party/boring-sys-4.22.0",
+            "third_party/lucide_icons_flutter-3.1.19",
+            "third_party/lz4-1.10.0",
+            "third_party/mbedtls-3.6.7",
+            "third_party/openvpn3-3.11.8",
+            "third_party/quiche-0.30.1",
+            "third_party/smoltcp-0.14.0",
+            "third_party/ts_netstack_smoltcp-0.7.1",
+            "third_party/x25519-dalek-2.0.1",
+            "third_party/xxhash-0.8.3"
+          )
+          foreach ($relative in $requiredPaths) {
+            $candidate = Join-Path $srcDir $relative
+            if (-not (Test-Path -LiteralPath $candidate)) {
+              throw "Source zip is missing required path: $relative"
+            }
+          }
+
+          "SOURCE_COMMIT=$sourceCommit" | Out-File -FilePath $env:GITHUB_ENV -Append
+          "source-commit=$sourceCommit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "short-sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Output "Extracted source commit: $sourceCommit"
+
+      - name: Install pinned Python
+        id: python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12.10"
+
+      - name: Verify vendored native sources and notices
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: python tool/check_openvpn_sources.py
+
+      - name: Install Java for Android SDK tooling
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install pinned .NET SDK for WiX MSI packaging
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 8.0.412
+
+      - name: Install Flutter from pinned commit
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $flutter = Join-Path $env:RUNNER_TEMP "flutter"
+          git init $flutter
+          git -C $flutter remote add origin https://github.com/flutter/flutter.git
+          $tagRef = "refs/tags/$($env:FLUTTER_VERSION)"
+          $refspec = "$($tagRef):$($tagRef)"
+          git -C $flutter fetch --depth 1 origin $refspec
+          if ($LASTEXITCODE -ne 0) { throw "Flutter tag fetch failed." }
+          git -C $flutter checkout --detach $tagRef
+          if ($LASTEXITCODE -ne 0) { throw "Flutter tag checkout failed." }
+          if ((git -C $flutter rev-parse HEAD) -ne $env:FLUTTER_COMMIT) {
+            throw "Flutter revision mismatch."
+          }
+          (Join-Path $flutter "bin") | Out-File -FilePath $env:GITHUB_PATH -Append
+          "USQUE_FLUTTER_ROOT=$flutter" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Install pinned Rust and native build tools
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          rustup toolchain install 1.97.1 --profile minimal --component clippy,rustfmt
+          if ($LASTEXITCODE -ne 0) { throw "Rust toolchain installation failed." }
+          rustup default 1.97.1
+          if ($LASTEXITCODE -ne 0) { throw "Rust default toolchain selection failed." }
+          rustup target add "${{ env.RUST_TARGET }}"
+          if ($LASTEXITCODE -ne 0) { throw "Rust target installation failed." }
+
+      - name: Install pinned Android SDK CMake for x64 build
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $androidSdk = if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_SDK_ROOT)) {
+            $env:ANDROID_SDK_ROOT
+          } else {
+            $env:ANDROID_HOME
+          }
+          if ([string]::IsNullOrWhiteSpace($androidSdk)) {
+            throw "Android SDK root is unavailable."
+          }
+          $sdkManager = Join-Path $androidSdk "cmdline-tools\latest\bin\sdkmanager.bat"
+          if (-not (Test-Path -LiteralPath $sdkManager -PathType Leaf)) {
+            throw "sdkmanager.bat was not found at $sdkManager"
+          }
+          & $sdkManager "ndk;29.0.14206865" "cmake;3.22.1"
+          if ($LASTEXITCODE -ne 0) { throw "Android SDK sdkmanager failed." }
+
+      - name: Create ignored local SDK configuration
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $androidSdk = $env:ANDROID_SDK_ROOT
+          if ([string]::IsNullOrWhiteSpace($androidSdk)) {
+            $androidSdk = $env:ANDROID_HOME
+          }
+          if ([string]::IsNullOrWhiteSpace($androidSdk)) {
+            throw "Android SDK root is unavailable."
+          }
+          $escape = {
+            param([string]$Value)
+            $Value.Replace("\", "\\").Replace(":", "\:")
+          }
+          $properties = @(
+            "sdk.dir=$(& $escape $androidSdk)"
+            "flutter.sdk=$(& $escape $env:USQUE_FLUTTER_ROOT)"
+          )
+          Set-Content apps/usque_gui/android/local.properties $properties -Encoding utf8NoBOM
+
+      # These deterministic tests do not create a TUN or mutate host networking.
+      - name: Test Windows workspace through pinned helper
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: ./tool/build_windows_rust_release.ps1 -Variant "${{ env.VARIANT }}" -CargoAction test
+
+      - name: Build Windows engine and Agent through pinned helper
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: ./tool/build_windows_rust_release.ps1 -Variant "${{ env.VARIANT }}"
+
+      - name: Compile native setup interface and run inert tests
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          & ./tool/build_windows_bootstrapper.ps1 `
+            -Variant "${{ env.VARIANT }}" `
+            -OutputDirectory (Join-Path $env:RUNNER_TEMP "windows-bootstrapper-${{ env.VARIANT }}") `
+            -Test
+          if ($LASTEXITCODE -ne 0) { throw "Bootstrapper compile or inert tests failed." }
+
+      # Reviewed patched engine built from pinned sources. There is no artifact
+      # restore step here: the source zip has no git history, and the token cannot
+      # read upstream engine artifacts. The verify-framework / verify-staged gates
+      # below are the same checks used in the source-build branch of build.yml.
+      - name: Build pinned Flutter Windows engine from source
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          python tool/flutter_windows_engine.py verify-framework "$env:USQUE_FLUTTER_ROOT"
+          if ($LASTEXITCODE -ne 0) { throw "Flutter framework and engine recipe differ." }
+          $selectionText = python tool/flutter_windows_engine.py create-build-directory `
+            --parent "$env:RUNNER_TEMP" --parent "$env:LOCALAPPDATA"
+          if ($LASTEXITCODE -ne 0) { throw "A fresh engine build directory with at least 40 GiB free is required." }
+          $engineDirectory = ($selectionText -join "`n" | ConvertFrom-Json).path
+          "USQUE_FLUTTER_ENGINE_ROOT=$engineDirectory" | Out-File -FilePath $env:GITHUB_ENV -Append
+          & ./tool/build_flutter_windows_engine.ps1 `
+            -Architecture "${{ env.FLUTTER_ARCH }}" `
+            -BuildDirectory $engineDirectory -Jobs 2 -RunTests `
+            -Python "${{ steps.python.outputs.python-path }}"
+          if ($LASTEXITCODE -ne 0) { throw "Pinned Flutter Windows engine source build failed." }
+
+      - name: Build Flutter Windows Release
+        working-directory: ${{ github.workspace }}/src/apps/usque_gui
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $engineSource = Join-Path $env:USQUE_FLUTTER_ENGINE_ROOT "flutter/engine/src"
+          $engineRecipe = Get-Content ../../tool/flutter_windows_engine_manifest.json -Raw | ConvertFrom-Json
+          $localEngine = $engineRecipe.architectures."${{ env.FLUTTER_ARCH }}"
+          $engineArguments = @("--local-engine-src-path=$engineSource", "--local-engine=$localEngine", "--local-engine-host=$localEngine")
+          flutter --suppress-analytics @engineArguments pub get --enforce-lockfile
+          if ($LASTEXITCODE -ne 0) { throw "Flutter dependency resolution failed." }
+          & ../../tool/prepare_windows_plugin_junctions.ps1 -FlutterProject .
+          $symbolDirectory = Join-Path $env:RUNNER_TEMP "flutter-symbols-windows-${{ env.VARIANT }}"
+          flutter --suppress-analytics @engineArguments build windows --release --no-pub --split-debug-info="$symbolDirectory"
+          if ($LASTEXITCODE -ne 0) { throw "Flutter Windows build failed." }
+          cmake --build "build/windows/${{ env.FLUTTER_ARCH }}" --config Release --target usque_proton_verification_test
+          if ($LASTEXITCODE -ne 0) { throw "Proton policy fixture build failed." }
+          & "./build/windows/${{ env.FLUTTER_ARCH }}/tests/Release/usque_proton_verification_test.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Proton policy fixture failed." }
+          cmake --build "build/windows/${{ env.FLUTTER_ARCH }}" --config Release --target usque_proton_webview_test
+          if ($LASTEXITCODE -ne 0) { throw "Proton cross-origin WebView fixture build failed." }
+          & "./build/windows/${{ env.FLUTTER_ARCH }}/tests/Release/usque_proton_webview_test.exe"
+          if ($LASTEXITCODE -ne 0) { throw "Proton cross-origin WebView fixture failed." }
+          $version = ((Get-Content pubspec.yaml | Where-Object { $_ -match '^version: ' }) -replace '^version:\s*', '').Trim()
+          $sourceCommit = $env:SOURCE_COMMIT
+          python ../../tool/archive_flutter_symbols.py archive `
+            --artifact "build/windows/${{ env.FLUTTER_ARCH }}/runner/Release/data/app.so" `
+            --symbols $symbolDirectory `
+            --output "$env:RUNNER_TEMP/flutter-symbol-archives" `
+            --version $version --source-commit $sourceCommit `
+            --platform windows --kind windows --architecture "windows-${{ env.FLUTTER_ARCH }}"
+          if ($LASTEXITCODE -ne 0) { throw "Flutter symbol validation failed." }
+          $engineSymbols = Join-Path $env:RUNNER_TEMP "flutter-symbol-archives/windows-engine-${{ env.VARIANT }}"
+          New-Item -ItemType Directory -Path $engineSymbols -Force | Out-Null
+          Copy-Item (Join-Path $env:USQUE_FLUTTER_ENGINE_ROOT "engine-build-${{ env.FLUTTER_ARCH }}.json") $engineSymbols
+          Copy-Item (Join-Path $engineSource "out/$localEngine/flutter_windows.dll.pdb") $engineSymbols
+
+      # These tests use fake engines and inert shell fixtures, not a live VPN.
+      - name: Run Windows runner and shell integration tests
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $testExecutable = "apps/usque_gui/build/windows/${{ env.FLUTTER_ARCH }}/tests/Release/usque_zero_trust_test.exe"
+          if (-not (Test-Path -LiteralPath $testExecutable -PathType Leaf)) {
+            throw "Windows runner test executable was not built: $testExecutable"
+          }
+          & $testExecutable
+          if ($LASTEXITCODE -ne 0) { throw "Windows runner tests failed: $LASTEXITCODE" }
+
+      - name: Assemble and verify compile-only application directory
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $directory = (
+            Resolve-Path "apps/usque_gui/build/windows/${{ env.FLUTTER_ARCH }}/runner/Release"
+          ).Path
+          python tool/flutter_windows_engine.py verify-staged `
+            --dll (Join-Path $directory "flutter_windows.dll") `
+            --build-manifest (Join-Path $env:USQUE_FLUTTER_ENGINE_ROOT "engine-build-${{ env.FLUTTER_ARCH }}.json") `
+            --architecture "${{ env.FLUTTER_ARCH }}"
+          if ($LASTEXITCODE -ne 0) { throw "Application does not contain the verified patched engine." }
+          Copy-Item `
+            "target/${{ env.RUST_TARGET }}/release/usque-engine.exe" `
+            $directory
+          Copy-Item `
+            "target/${{ env.RUST_TARGET }}/release/usque-agent.exe" `
+            $directory
+          Copy-Item `
+            "target/${{ env.RUST_TARGET }}/release/usque-uninstall.exe" `
+            $directory
+          Copy-Item `
+            "target/${{ env.RUST_TARGET }}/release/usque-update.exe" `
+            $directory
+          Copy-Item `
+            "third_party/wintun-0.14.1/wintun/bin/${{ env.WINTUN_ARCH }}/wintun.dll" `
+            $directory
+          $required = @(
+            "usque.exe"
+            "usque-engine.exe"
+            "usque-agent.exe"
+            "usque-uninstall.exe"
+            "usque-update.exe"
+            "wintun.dll"
+            "flutter_windows.dll"
+            "data"
+          )
+          foreach ($name in $required) {
+            $path = Join-Path $directory $name
+            if (-not (Test-Path -LiteralPath $path)) {
+              throw "Compile-only Windows output is missing $name."
+            }
+          }
+          & ./tool/verify_pe_architecture.ps1 `
+            -Root $directory `
+            -Architecture "${{ env.PE_ARCH }}"
+          Write-Output "WINDOWS_BUILD_OK=$directory"
+
+      # VM-only installable test package. The existing local-validation helper
+      # creates a throwaway CurrentUser self-signed code-signing identity, signs
+      # the payload and MSI, and removes the identity and its private key in
+      # finally. It never writes to the Windows Root store. This MSI is NOT an
+      # official release; use it only in an isolated VM.
+      - name: Build VM-only test-signed MSI (local validation)
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $releaseDirectory = (
+            Resolve-Path "apps/usque_gui/build/windows/${{ env.FLUTTER_ARCH }}/runner/Release"
+          ).Path
+          $payload = Join-Path $env:RUNNER_TEMP "fusiontun-local-validation-payload"
+          if (Test-Path -LiteralPath $payload) { Remove-Item -LiteralPath $payload -Recurse -Force }
+          Copy-Item -LiteralPath $releaseDirectory -Destination $payload -Recurse
+          Get-ChildItem -LiteralPath $payload -Recurse -Force -File -Filter "*.pdb" |
+            Remove-Item -Force
+          Get-ChildItem -LiteralPath $payload -Recurse -Force -File -Filter "usque_zero_trust_test.exe" |
+            Remove-Item -Force
+          $reparse = Get-ChildItem -LiteralPath $payload -Recurse -Force |
+            Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 } |
+            Select-Object -First 1
+          if ($null -ne $reparse) {
+            throw "MSI payload contains a reparse point: $($reparse.FullName)"
+          }
+
+          $versionLine = Get-Content apps/usque_gui/pubspec.yaml |
+            Where-Object { $_ -match '^version: ' } |
+            Select-Object -First 1
+          $version = ($versionLine -replace '^version:\s*', '').Trim().Split('+')[0]
+          if ($version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') {
+            throw "Unexpected application version for MSI: $version"
+          }
+
+          $msiOutput = Join-Path $env:RUNNER_TEMP "fusiontun-local-validation-msi"
+          if (Test-Path -LiteralPath $msiOutput) { Remove-Item -LiteralPath $msiOutput -Recurse -Force }
+          New-Item -ItemType Directory -Path $msiOutput -Force | Out-Null
+
+          & ./tool/build_windows_local_validation.ps1 `
+            -Variant "${{ env.VARIANT }}" `
+            -Version $version `
+            -BuildLabel "local-validation" `
+            -FlutterReleaseDirectory $payload `
+            -OutputDirectory $msiOutput
+          if ($LASTEXITCODE -ne 0) { throw "Test-signed MSI build failed." }
+
+          $msi = @(Get-ChildItem -LiteralPath $msiOutput -Filter "*.msi" -File)
+          if ($msi.Count -ne 1) {
+            throw "Expected exactly one local-validation MSI, found $($msi.Count)."
+          }
+          "USQUE_LOCAL_VALIDATION_MSI=$($msi[0].FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Output "LOCAL_VALIDATION_MSI=$($msi[0].FullName)"
+
+      - name: Stage release directory, generate SHA-256 checksums and summary
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $sourceCommit = $env:SOURCE_COMMIT
+          $shortSha = $sourceCommit.Substring(0, 7)
+          $stageRoot = Join-Path $env:GITHUB_WORKSPACE "stage"
+          $staging = Join-Path $stageRoot ("FusionTun-windows-x64-" + $shortSha)
+          if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+          New-Item -ItemType Directory -Path $staging -Force | Out-Null
+
+          $releaseDirectory = (
+            Resolve-Path "apps/usque_gui/build/windows/${{ env.FLUTTER_ARCH }}/runner/Release"
+          ).Path
+          Copy-Item -Path (Join-Path $releaseDirectory "*") -Destination $staging -Recurse
+
+          $localMsi = $env:USQUE_LOCAL_VALIDATION_MSI
+          if ([string]::IsNullOrWhiteSpace($localMsi) -or -not (Test-Path -LiteralPath $localMsi -PathType Leaf)) {
+            throw "The VM-only local-validation MSI is missing: $localMsi"
+          }
+          Copy-Item -LiteralPath $localMsi -Destination $staging
+
+          $version = ((Get-Content apps/usque_gui/pubspec.yaml | Where-Object { $_ -match '^version: ' }) -replace '^version:\s*', '').Trim()
+
+          $files = Get-ChildItem -LiteralPath $staging -Recurse -File | Sort-Object FullName
+          $checksumLines = @()
+          $summaryRows = @()
+          foreach ($file in $files) {
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLower()
+            $relative = $file.FullName.Substring($staging.Length + 1).Replace("\", "/")
+            $checksumLines += ($hash + "  " + $relative)
+            $summaryRows += ($relative + " | " + $hash)
+          }
+          Set-Content -LiteralPath (Join-Path $staging "SHA256SUMS.txt") -Value $checksumLines -Encoding utf8NoBOM
+
+          $zipPath = Join-Path $stageRoot ("FusionTun-windows-x64-" + $shortSha + ".zip")
+          if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+          # Zip the staging directory's contents so zip root == SHA256SUMS.txt paths.
+          Compress-Archive -Path (Join-Path $staging "*") -DestinationPath $zipPath
+
+          $summary = @()
+          $summary += "# FusionTun Windows x64-v2 build"
+          $summary += ""
+          $summary += "- Source commit: " + $sourceCommit
+          $summary += "- Version: " + $version
+          $summary += "- Package: FusionTun-windows-x64-" + $shortSha + ".zip"
+          $summary += "- VM-only test-signed MSI: " + (Split-Path -Leaf $localMsi) + " (throwaway self-signed identity; NOT an official release; isolated VM use only)"
+          $summary += ""
+          $summary += "| File | SHA-256 |"
+          $summary += "| --- | --- |"
+          $summary += $summaryRows
+          Set-Content -Path $env:GITHUB_STEP_SUMMARY -Value $summary
+          Write-Output "STAGED_AT=$staging"
+          Write-Output "PACKAGE_ZIP=$zipPath"
+
+      - name: Preserve matching Windows Flutter symbols separately
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FusionTun-flutter-symbols-windows-${{ steps.download.outputs.short-sha }}
+          path: ${{ runner.temp }}/flutter-symbol-archives
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: FusionTun-windows-x64-${{ steps.download.outputs.short-sha }}
+          path: |
+            ${{ github.workspace }}/stage/FusionTun-windows-x64-${{ steps.download.outputs.short-sha }}
+            ${{ github.workspace }}/stage/FusionTun-windows-x64-${{ steps.download.outputs.short-sha }}.zip
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Remove local build configuration
+        if: ${{ always() }}
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: Remove-Item apps/usque_gui/android/local.properties -Force -ErrorAction SilentlyContinue
+#锛堟敞锛氬唴瀹圭敱AI鐢熸垚锛�
