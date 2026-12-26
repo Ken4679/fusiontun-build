@@ -241,6 +241,8 @@ jobs:
       - name: Test Windows workspace through pinned helper
         working-directory: ${{ github.workspace }}/src
         shell: pwsh
+        env:
+          RUST_TEST_THREADS: "1"
         run: ./tool/build_windows_rust_release.ps1 -Variant "${{ env.VARIANT }}" -CargoAction test
 
       - name: Build Windows engine and Agent through pinned helper
