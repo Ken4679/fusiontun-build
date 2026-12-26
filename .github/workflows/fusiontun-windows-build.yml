@@ -518,4 +518,3 @@ jobs:
         working-directory: ${{ github.workspace }}/src
         shell: pwsh
         run: Remove-Item apps/usque_gui/android/local.properties -Force -ErrorAction SilentlyContinue
-#锛堟敞锛氬唴瀹圭敱AI鐢熸垚锛�
