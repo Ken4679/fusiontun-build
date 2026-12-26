@@ -115,14 +115,6 @@ jobs:
             }
           }
 
-          # The source archive omits this Mbed TLS loader, which config.py needs
-          # to add framework/scripts to Python's module search path.
-          $mbedtlsPathHelper = Join-Path $srcDir "third_party/mbedtls-3.6.7/scripts/framework_scripts_path.py"
-          if (-not (Test-Path -LiteralPath $mbedtlsPathHelper -PathType Leaf)) {
-            $helperContent = "import os`nimport sys`n`nsys.path.append(os.path.join(os.path.dirname(__file__), os.path.pardir, 'framework', 'scripts'))`n"
-            Set-Content -LiteralPath $mbedtlsPathHelper -Value $helperContent -Encoding utf8NoBOM
-          }
-
           "SOURCE_COMMIT=$sourceCommit" | Out-File -FilePath $env:GITHUB_ENV -Append
           "source-commit=$sourceCommit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "short-sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -138,6 +130,16 @@ jobs:
         working-directory: ${{ github.workspace }}/src
         shell: pwsh
         run: python tool/check_openvpn_sources.py
+
+      - name: Restore Mbed TLS Python framework loader
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          $mbedtlsPathHelper = "third_party/mbedtls-3.6.7/scripts/framework_scripts_path.py"
+          if (-not (Test-Path -LiteralPath $mbedtlsPathHelper -PathType Leaf)) {
+            $helperContent = "import os`nimport sys`n`nsys.path.append(os.path.join(os.path.dirname(__file__), os.path.pardir, 'framework', 'scripts'))`n"
+            Set-Content -LiteralPath $mbedtlsPathHelper -Value $helperContent -Encoding utf8NoBOM
+          }
 
       - name: Install Java for Android SDK tooling
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
