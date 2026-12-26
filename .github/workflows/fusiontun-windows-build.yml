@@ -203,6 +203,11 @@ jobs:
           }
           & $sdkManager "ndk;29.0.14206865" "cmake;3.22.1"
           if ($LASTEXITCODE -ne 0) { throw "Android SDK sdkmanager failed." }
+          $cmake = Join-Path $androidSdk "cmake\3.22.1\bin\cmake.exe"
+          if (-not (Test-Path -LiteralPath $cmake -PathType Leaf)) {
+            throw "Pinned CMake was not found at $cmake"
+          }
+          "CMAKE=$cmake" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Create ignored local SDK configuration
         working-directory: ${{ github.workspace }}/src
