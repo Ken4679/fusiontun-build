@@ -91,6 +91,7 @@ jobs:
             throw "SOURCE_COMMIT.txt is not a 40-hex lowercase SHA: $sourceCommit"
           }
           $shortSha = $sourceCommit.Substring(0, 7)
+          $cargoLockSha = (Get-FileHash -LiteralPath (Join-Path $srcDir "Cargo.lock") -Algorithm SHA256).Hash.ToLower()
 
           $requiredPaths = @(
             "tool/build_windows_rust_release.ps1",
@@ -128,6 +129,7 @@ jobs:
           "SOURCE_COMMIT=$sourceCommit" | Out-File -FilePath $env:GITHUB_ENV -Append
           "source-commit=$sourceCommit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "short-sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "cargo-lock-sha=$cargoLockSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Output "Extracted source commit: $sourceCommit"
 
       - name: Install pinned Python
@@ -156,11 +158,6 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-
-      - name: Install pinned .NET SDK for WiX MSI packaging
-        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
-        with:
-          dotnet-version: 8.0.412
 
       - name: Install Flutter from pinned commit
         shell: pwsh
@@ -193,6 +190,15 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Rust default toolchain selection failed." }
           rustup target add "${{ env.RUST_TARGET }}"
           if ($LASTEXITCODE -ne 0) { throw "Rust target installation failed." }
+
+      - name: Restore Cargo test cache
+        id: cargo_test_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            src/target/debug
+          key: fusiontun-win-rust-test-v1-x64-v2-rust-1.97.1-${{ steps.download.outputs.cargo-lock-sha }}
 
       - name: Install pinned Android SDK CMake for x64 build
         shell: pwsh
@@ -243,10 +249,33 @@ jobs:
         shell: pwsh
         run: ./tool/build_windows_rust_release.ps1 -Variant "${{ env.VARIANT }}" -CargoAction test
 
+      - name: Save Cargo test cache
+        if: always() && steps.cargo_test_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            src/target/debug
+          key: ${{ steps.cargo_test_cache.outputs.cache-primary-key }}
+
+      - name: Restore Cargo release cache
+        id: cargo_release_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: src/target/x86_64-pc-windows-msvc/release
+          key: fusiontun-win-rust-release-v1-x64-v2-rust-1.97.1-${{ steps.download.outputs.cargo-lock-sha }}
+
       - name: Build Windows engine and Agent through pinned helper
         working-directory: ${{ github.workspace }}/src
         shell: pwsh
         run: ./tool/build_windows_rust_release.ps1 -Variant "${{ env.VARIANT }}"
+
+      - name: Save Cargo release cache
+        if: always() && steps.cargo_release_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: src/target/x86_64-pc-windows-msvc/release
+          key: ${{ steps.cargo_release_cache.outputs.cache-primary-key }}
 
       - name: Compile native setup interface and run inert tests
         working-directory: ${{ github.workspace }}/src
@@ -382,6 +411,11 @@ jobs:
             -Root $directory `
             -Architecture "${{ env.PE_ARCH }}"
           Write-Output "WINDOWS_BUILD_OK=$directory"
+
+      - name: Install pinned .NET SDK for WiX MSI packaging
+        uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
+        with:
+          dotnet-version: 8.0.412
 
       # VM-only installable test package. The existing local-validation helper
       # creates a throwaway CurrentUser self-signed code-signing identity, signs
