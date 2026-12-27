@@ -1,6 +1,6 @@
 name: FusionTun Windows Build (x64-v2)
 
-# Manual-only Windows x64-v2 compile for the private FusionTun repository.
+# Manual-only Windows x64-v2 compile for the FusionTun repository.
 #
 # Source layout on the runner:
 #   ${{ github.workspace }}/src  = unzipped FusionTun-src-<YYYYMMDD>.zip
@@ -17,11 +17,14 @@ name: FusionTun Windows Build (x64-v2)
 #   manifest. No verification gate is relaxed.
 #
 # Engine cache design (fail-closed, strict re-verification after restore):
-#   - Fixed, cacheable engine root under LOCALAPPDATA:
-#     $LOCALAPPDATA/usque-flutter-engine-x64 (create-build-directory --name;
-#     marker Kind=usque-flutter-engine-v1 and RecipeSha256 must match the current
-#     recipe, otherwise the tool errors out). All cache paths come from the
-#     engine_paths step outputs, not a hardcoded temp volume.
+#   - Fixed, cacheable engine root on the selected runner volume:
+#     <RUNNER_TEMP or LOCALAPPDATA>/usque-flutter-engine-x64. The workflow picks
+#     a volume with at least 40 GiB free (GitHub-hosted Windows runners usually
+#     have enough only on the D: work volume behind RUNNER_TEMP), then
+#     create-build-directory --name; marker Kind=usque-flutter-engine-v1 and
+#     RecipeSha256 must match the current recipe, otherwise the tool errors out).
+#     All cache paths come from the engine_paths step outputs, not a hardcoded
+#     temp volume.
 #   - Three separate caches, keys pinned to recipe_sha256 (never to a mutable
 #     source commit): prepare (checkout + gclient deps + depot_tools + state),
 #     release out (host_release + staged manifest), test out (host_debug_test).
@@ -370,9 +373,10 @@ jobs:
           "recipe-sha256=$recipeSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "ENGINE_RECIPE_SHA256=$recipeSha" | Out-File -FilePath $env:GITHUB_ENV -Append
 
-      # Engine paths are fixed under LOCALAPPDATA (the GitHub Windows runner's
-      # RUNNER_TEMP volume typically lacks 40 GiB free); every cache path below
-      # references these outputs. Forward-slash normalized, compared
+      # Engine paths live under the runner volume that has at least 40 GiB free
+      # (RUNNER_TEMP on GitHub-hosted Windows runners usually points at the roomy
+      # D: work drive; LOCALAPPDATA on C: can be too small). Every cache path
+      # below references these outputs. Forward-slash normalized, compared
       # case-insensitively after create-build-directory resolves the root.
       - name: Resolve fixed engine paths
         id: engine_paths
@@ -380,9 +384,37 @@ jobs:
         run: |
           Set-StrictMode -Version Latest
           $ErrorActionPreference = "Stop"
-          $root = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA $env:ENGINE_ROOT_NAME))
+          $minimumFree = 40GB
+          $selectedParent = $null
+          $selectedFree = -1L
+          $observations = @()
+          foreach ($candidate in @($env:RUNNER_TEMP, $env:LOCALAPPDATA)) {
+            if ([string]::IsNullOrWhiteSpace($candidate)) { continue }
+            try {
+              $candidatePath = [IO.Path]::GetFullPath($candidate)
+              if (-not (Test-Path -LiteralPath $candidatePath -PathType Container)) {
+                $observations += "$candidatePath: not a directory"
+                continue
+              }
+              $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($candidatePath))
+              $free = [int64]$drive.AvailableFreeSpace
+              $observations += ("{0}: {1:N2} GiB free" -f $candidatePath, ($free / 1GB))
+              if ($free -ge $minimumFree -and $free -gt $selectedFree) {
+                $selectedParent = $candidatePath
+                $selectedFree = $free
+              }
+            } catch {
+              $observations += "${candidate}: $($_.Exception.Message)"
+            }
+          }
+          if ($null -eq $selectedParent) {
+            throw "Engine source build needs at least 40 GiB free on RUNNER_TEMP or LOCALAPPDATA: $($observations -join '; ')"
+          }
+          Write-Output ("Selected engine parent: {0} ({1:N2} GiB free)" -f $selectedParent, ($selectedFree / 1GB))
+          $root = [IO.Path]::GetFullPath((Join-Path $selectedParent $env:ENGINE_ROOT_NAME))
           $root = $root.Replace('\', '/')
           $paths = [ordered]@{
+            "engine-parent"       = $selectedParent
             "engine-root"         = $root
             "engine-flutter"     = "$root/flutter"
             "engine-depot"        = "$root/depot_tools"
@@ -433,10 +465,11 @@ jobs:
           Set-StrictMode -Version Latest
           $ErrorActionPreference = "Stop"
           $expectedRoot = [IO.Path]::GetFullPath("${{ steps.engine_paths.outputs.engine-root }}").Replace('\', '/')
+          $selectedParent = "${{ steps.engine_paths.outputs.engine-parent }}"
           $selectionText = python tool/flutter_windows_engine.py create-build-directory `
-            --parent "$env:LOCALAPPDATA" `
+            --parent "$selectedParent" `
             --name "$env:ENGINE_ROOT_NAME"
-          if ($LASTEXITCODE -ne 0) { throw "A reusable engine build root with at least 40 GiB free is required." }
+          if ($LASTEXITCODE -ne 0) { throw "A reusable engine build root with at least 40 GiB free is required on '$selectedParent'." }
           $engineDirectory = ($selectionText -join "`n" | ConvertFrom-Json).path
           $resolvedRoot = [IO.Path]::GetFullPath($engineDirectory).Replace('\', '/')
           if (-not $resolvedRoot.Equals($expectedRoot, [StringComparison]::OrdinalIgnoreCase)) {
