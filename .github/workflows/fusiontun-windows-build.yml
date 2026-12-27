@@ -393,7 +393,7 @@ jobs:
             try {
               $candidatePath = [IO.Path]::GetFullPath($candidate)
               if (-not (Test-Path -LiteralPath $candidatePath -PathType Container)) {
-                $observations += "$candidatePath: not a directory"
+                $observations += "${candidatePath}: not a directory"
                 continue
               }
               $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($candidatePath))
