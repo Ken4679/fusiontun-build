@@ -11,11 +11,30 @@ name: FusionTun Windows Build (x64-v2)
 #   read the upstream GeorgeXie2333/usque-app Actions artifacts/attestations.
 #   Therefore the two engine "artifact restore" paths from the upstream build.yml
 #   (flutter_windows_release_engine.py restore and flutter_windows_engine_package.py
-#   restore) are intentionally omitted. This workflow goes straight down the
+#   restore) are intentionally omitted. This workflow goes down the
 #   "build the reviewed patched engine from pinned sources" branch (same steps as
-#   .github/workflows/flutter-engine.yml): verify-framework -> create-build-directory
-#   -> build_flutter_windows_engine.ps1 -RunTests, then verify-staged against the
-#   freshly built engine manifest. No verification gate is relaxed.
+#   .github/workflows/flutter-engine.yml), then verify-staged against the engine
+#   manifest. No verification gate is relaxed.
+#
+# Engine cache design (fail-closed, strict re-verification after restore):
+#   - Fixed, cacheable engine root under LOCALAPPDATA:
+#     $LOCALAPPDATA/usque-flutter-engine-x64 (create-build-directory --name;
+#     marker Kind=usque-flutter-engine-v1 and RecipeSha256 must match the current
+#     recipe, otherwise the tool errors out). All cache paths come from the
+#     engine_paths step outputs, not a hardcoded temp volume.
+#   - Three separate caches, keys pinned to recipe_sha256 (never to a mutable
+#     source commit): prepare (checkout + gclient deps + depot_tools + state),
+#     release out (host_release + staged manifest), test out (host_debug_test).
+#   - Restore order: prepare restore -> create-build-directory -> Prepare only if
+#     prepare state is absent/invalid -> prepare cache measured/saved before any
+#     out/ exists -> release/test out restore -> explicit verify-source ->
+#     verify-output (manifest/DLL PE arch+hash/required release
+#     files/engine_tests=="passed"). Only a passing verify-output may skip the
+#     Build phase; otherwise the stale manifest is removed and Build resumes
+#     incrementally (ninja). verify-staged later still runs unchanged.
+#   - Cache saves are size-gated and continue-on-error: a skipped/failed save
+#     means a full rebuild on the next run; it never relaxes a verification gate.
+#   - Only the pinned SHA actions/cache restore and save composites are used.
 #
 # Artifact contents:
 #   - compile-only application directory + SHA256SUMS.txt (unsigned)
@@ -49,6 +68,21 @@ jobs:
       FLUTTER_ARCH: x64
       WINTUN_ARCH: amd64
       PE_ARCH: x64
+      # Fixed engine build root name passed to create-build-directory --name.
+      ENGINE_ROOT_NAME: usque-flutter-engine-x64
+      # Per-cache size gates (bytes). The repository cache quota (10 GiB) is
+      # shared with the two existing cargo caches; engine caches are gated to a
+      # combined 8 GiB ceiling (prepare 4 GiB, host_release 3 GiB, host_debug_test
+      # 1 GiB) to leave headroom. The release output cache gets the larger share
+      # because it enables ninja resume after an interrupted release compile; the
+      # debug-test cache is skipped if it exceeds 1 GiB. These are conservative
+      # estimates from outside a Windows runner; after the first real run,
+      # measure actual bytes and retune the gates. A gate hit skips that cache
+      # save (next run rebuilds) rather than overfilling the quota; it never
+      # relaxes a verification gate.
+      ENGINE_PREPARE_CACHE_MAX_BYTES: "4294967296"
+      ENGINE_RELEASE_CACHE_MAX_BYTES: "3221225472"
+      ENGINE_TEST_CACHE_MAX_BYTES: "1073741824"
     steps:
       - name: Download and extract FusionTun source zip from latest Release
         id: download
@@ -60,15 +94,22 @@ jobs:
           $ErrorActionPreference = "Stop"
           $srcDir = Join-Path $env:GITHUB_WORKSPACE "src"
           $downloadDir = Join-Path $env:RUNNER_TEMP "fusiontun-src"
+          if (Test-Path -LiteralPath $downloadDir) {
+            Remove-Item -LiteralPath $downloadDir -Recurse -Force
+          }
           New-Item -ItemType Directory -Path $downloadDir -Force | Out-Null
           New-Item -ItemType Directory -Path $srcDir -Force | Out-Null
 
           gh release download --repo ${{ github.repository }} --pattern "FusionTun-src-*.zip" --dir $downloadDir
           if ($LASTEXITCODE -ne 0) { throw "Failed to download FusionTun-src-*.zip from the latest Release." }
 
-          $zip = Get-ChildItem -LiteralPath $downloadDir -Filter "FusionTun-src-*.zip" |
-            Sort-Object Name -Descending | Select-Object -First 1
-          if ($null -eq $zip) { throw "No FusionTun-src-*.zip was downloaded." }
+          # Require exactly one source zip in the latest Release. Upload the new
+          # source zip to its own Release; do not keep older source zips beside it.
+          $zips = @(Get-ChildItem -LiteralPath $downloadDir -Filter "FusionTun-src-*.zip" -File)
+          if ($zips.Count -ne 1) {
+            throw "Expected exactly one FusionTun-src-*.zip asset in the latest Release, found $($zips.Count): $($zips.Name -join ', '). Upload only the current source zip to a new Release."
+          }
+          $zip = $zips[0]
 
           Expand-Archive -LiteralPath $zip.FullName -DestinationPath $srcDir -Force
           $timestampLimit = [DateTime]::UtcNow.AddMinutes(-1)
@@ -86,9 +127,9 @@ jobs:
           if (-not (Test-Path -LiteralPath $commitFile -PathType Leaf)) {
             throw "SOURCE_COMMIT.txt is missing from the source zip."
           }
-          $sourceCommit = [IO.File]::ReadAllText($commitFile).Trim().Trim([char]0xFEFF).Trim().ToLower()
-          if ($sourceCommit -notmatch '^[0-9a-f]{40}$') {
-            throw "SOURCE_COMMIT.txt is not a 40-hex lowercase SHA: $sourceCommit"
+          $sourceCommit = [IO.File]::ReadAllText($commitFile).Trim().Trim([char]0xFEFF).Trim()
+          if ($sourceCommit -cnotmatch '^[0-9a-f]{40}$') {
+            throw "SOURCE_COMMIT.txt must contain exactly one 40-character lowercase SHA without extra lines: $sourceCommit"
           }
           $shortSha = $sourceCommit.Substring(0, 7)
           $cargoLockSha = (Get-FileHash -LiteralPath (Join-Path $srcDir "Cargo.lock") -Algorithm SHA256).Hash.ToLower()
@@ -102,6 +143,8 @@ jobs:
             "tool/prepare_windows_plugin_junctions.ps1",
             "tool/verify_pe_architecture.ps1",
             "tool/check_openvpn_sources.py",
+            "crates/usque-transport/src/warp_wg_underlay/probe.rs",
+            "crates/usque-engine/src/wg_underlay.rs",
             "Cargo.lock",
             "apps/usque_gui/pubspec.yaml",
             "apps/usque_gui/pubspec.lock",
@@ -250,7 +293,12 @@ jobs:
         run: ./tool/build_windows_rust_release.ps1 -Variant "${{ env.VARIANT }}" -CargoAction test
 
       - name: Save Cargo test cache
-        if: always() && steps.cargo_test_cache.outputs.cache-hit != 'true'
+        if: >-
+          always() &&
+          steps.cargo_test_cache.outcome == 'success' &&
+          steps.cargo_test_cache.outputs.cache-hit != 'true' &&
+          steps.cargo_test_cache.outputs.cache-primary-key != ''
+        continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -271,7 +319,12 @@ jobs:
         run: ./tool/build_windows_rust_release.ps1 -Variant "${{ env.VARIANT }}"
 
       - name: Save Cargo release cache
-        if: always() && steps.cargo_release_cache.outputs.cache-hit != 'true'
+        if: >-
+          always() &&
+          steps.cargo_release_cache.outcome == 'success' &&
+          steps.cargo_release_cache.outputs.cache-hit != 'true' &&
+          steps.cargo_release_cache.outputs.cache-primary-key != ''
+        continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: src/target/x86_64-pc-windows-msvc/release
@@ -287,11 +340,13 @@ jobs:
             -Test
           if ($LASTEXITCODE -ne 0) { throw "Bootstrapper compile or inert tests failed." }
 
-      # Reviewed patched engine built from pinned sources. There is no artifact
-      # restore step here: the source zip has no git history, and the token cannot
-      # read upstream engine artifacts. The verify-framework / verify-staged gates
-      # below are the same checks used in the source-build branch of build.yml.
-      - name: Build pinned Flutter Windows engine from source
+      # Reviewed patched engine built from pinned sources. There is no upstream
+      # artifact restore step: the source zip has no git history, and the token
+      # cannot read upstream engine artifacts. The verify-framework / verify-source
+      # / verify-output / verify-staged gates below are the same source-build checks
+      # used in build.yml; caches are re-verified strictly after restore, and no
+      # gate below is relaxed.
+      - name: Verify pinned Flutter framework against engine recipe
         working-directory: ${{ github.workspace }}/src
         shell: pwsh
         run: |
@@ -299,16 +354,408 @@ jobs:
           $ErrorActionPreference = "Stop"
           python tool/flutter_windows_engine.py verify-framework "$env:USQUE_FLUTTER_ROOT"
           if ($LASTEXITCODE -ne 0) { throw "Flutter framework and engine recipe differ." }
+
+      - name: Read engine recipe identity
+        id: recipe
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $recipeText = python tool/flutter_windows_engine.py recipe
+          if ($LASTEXITCODE -ne 0) { throw "Engine recipe validation failed." }
+          $recipeInfo = ($recipeText -join "`n") | ConvertFrom-Json
+          $recipeSha = [string]$recipeInfo.recipe_sha256
+          if ($recipeSha -notmatch '^[0-9a-f]{64}$') { throw "recipe_sha256 is not a 64-hex SHA-256." }
+          "recipe-sha256=$recipeSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "ENGINE_RECIPE_SHA256=$recipeSha" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      # Engine paths are fixed under LOCALAPPDATA (the GitHub Windows runner's
+      # RUNNER_TEMP volume typically lacks 40 GiB free); every cache path below
+      # references these outputs. Forward-slash normalized, compared
+      # case-insensitively after create-build-directory resolves the root.
+      - name: Resolve fixed engine paths
+        id: engine_paths
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $root = [IO.Path]::GetFullPath((Join-Path $env:LOCALAPPDATA $env:ENGINE_ROOT_NAME))
+          $root = $root.Replace('\', '/')
+          $paths = [ordered]@{
+            "engine-root"         = $root
+            "engine-flutter"     = "$root/flutter"
+            "engine-depot"        = "$root/depot_tools"
+            "engine-prepared"     = "$root/prepared-state.json"
+            "engine-marker"       = "$root/usque-engine-build-root.json"
+            "engine-release-out"  = "$root/flutter/engine/src/out/host_release"
+            "engine-test-out"     = "$root/flutter/engine/src/out/host_debug_test"
+            "engine-manifest-dir" = "$root/engine-manifest"
+          }
+          foreach ($key in $paths.Keys) {
+            "$key=$($paths[$key])" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      # Prepare cache: engine checkout, gclient-synced deps, depot_tools and the
+      # prepared-state record. Key is pinned to recipe_sha256 only (no mutable
+      # source commit); exact key match, no prefix fallback.
+      - name: Restore engine prepare cache
+        id: engine_prepare_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.engine_paths.outputs.engine-flutter }}
+            ${{ steps.engine_paths.outputs.engine-depot }}
+            ${{ steps.engine_paths.outputs.engine-prepared }}
+            ${{ steps.engine_paths.outputs.engine-marker }}
+          key: fusiontun-engine-prepare-x64-v1-${{ steps.recipe.outputs.recipe-sha256 }}
+
+      - name: Clear an empty restored engine root before marker validation
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $root = "${{ steps.engine_paths.outputs.engine-root }}"
+          if (Test-Path -LiteralPath $root) {
+            $marker = "${{ steps.engine_paths.outputs.engine-marker }}"
+            $prepared = "${{ steps.engine_paths.outputs.engine-prepared }}"
+            if (-not (Test-Path -LiteralPath $marker -PathType Leaf) -and
+                -not (Test-Path -LiteralPath $prepared -PathType Leaf)) {
+              Remove-Item -LiteralPath $root -Recurse -Force
+            }
+          }
+
+      - name: Resolve fixed engine build root
+        id: engine_root
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $expectedRoot = [IO.Path]::GetFullPath("${{ steps.engine_paths.outputs.engine-root }}").Replace('\', '/')
           $selectionText = python tool/flutter_windows_engine.py create-build-directory `
-            --parent "$env:RUNNER_TEMP" --parent "$env:LOCALAPPDATA"
-          if ($LASTEXITCODE -ne 0) { throw "A fresh engine build directory with at least 40 GiB free is required." }
+            --parent "$env:LOCALAPPDATA" `
+            --name "$env:ENGINE_ROOT_NAME"
+          if ($LASTEXITCODE -ne 0) { throw "A reusable engine build root with at least 40 GiB free is required." }
           $engineDirectory = ($selectionText -join "`n" | ConvertFrom-Json).path
-          "USQUE_FLUTTER_ENGINE_ROOT=$engineDirectory" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $resolvedRoot = [IO.Path]::GetFullPath($engineDirectory).Replace('\', '/')
+          if (-not $resolvedRoot.Equals($expectedRoot, [StringComparison]::OrdinalIgnoreCase)) {
+            throw "Engine build root '$resolvedRoot' does not match expected '$expectedRoot'."
+          }
+          "engine-root=$resolvedRoot" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "USQUE_FLUTTER_ENGINE_ROOT=$resolvedRoot" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Output "Engine build root: $resolvedRoot"
+
+      - name: Check restored prepare state
+        id: prepare_state
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $ready = "false"
+          $root = $env:USQUE_FLUTTER_ENGINE_ROOT
+          try {
+            if (-not [string]::IsNullOrWhiteSpace($root)) {
+              $prepared = Join-Path $root "prepared-state.json"
+              $flutter = Join-Path $root "flutter"
+              $depot = Join-Path $root "depot_tools"
+              $gitBat = Join-Path $depot "git.bat"
+              if (Test-Path -LiteralPath $prepared -PathType Leaf) {
+                $state = Get-Content -LiteralPath $prepared -Raw | ConvertFrom-Json
+                $recipe = Get-Content "tool/flutter_windows_engine_manifest.json" -Raw | ConvertFrom-Json
+                $hooksOk = ($null -ne $state.HooksExitCode -and [int]$state.HooksExitCode -eq 0)
+                $recipeOk = ($state.RecipeSha256 -eq $env:ENGINE_RECIPE_SHA256)
+                $gitBatOk = (Test-Path -LiteralPath $gitBat -PathType Leaf)
+                # Recompute the .gclient hash recorded in prepared-state.
+                $gclientOk = $false
+                $gclientFile = Join-Path $flutter ".gclient"
+                if (Test-Path -LiteralPath $gclientFile -PathType Leaf) {
+                  $actualGclient = (Get-FileHash -LiteralPath $gclientFile -Algorithm SHA256).Hash.ToLower()
+                  $recordedGclient = [string]$state.GclientSha256
+                  $gclientOk = ($actualGclient -eq $recordedGclient.ToLower())
+                }
+                # depot_tools commit must agree across state, checkout HEAD and recipe.
+                $depotOk = $false
+                if ($gclientOk) {
+                  $depotHead = (& git -C $depot rev-parse HEAD 2>$null)
+                  if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($depotHead)) {
+                    $depotHead = $depotHead.Trim()
+                    $depotOk = ($state.DepotToolsCommit -eq $recipe.depot_tools_commit -and
+                                $depotHead -eq $recipe.depot_tools_commit)
+                  }
+                }
+                if ($recipeOk -and $hooksOk -and $gitBatOk -and $gclientOk -and $depotOk) {
+                  $ready = "true"
+                }
+              }
+            }
+          } catch {
+            # Missing/malformed restored metadata means not ready; Prepare rebuilds it.
+            $ready = "false"
+          }
+          # git rev-parse failure is an expected not-ready result; do not let the
+          # GitHub pwsh wrapper fail the step on a stale nonzero LASTEXITCODE.
+          $global:LASTEXITCODE = 0
+          "prepared-ready=$ready" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Prepare engine checkout (deps, patches, hooks)
+        id: engine_prepare
+        if: steps.prepare_state.outputs.prepared-ready != 'true'
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
           & ./tool/build_flutter_windows_engine.ps1 `
             -Architecture "${{ env.FLUTTER_ARCH }}" `
-            -BuildDirectory $engineDirectory -Jobs 2 -RunTests `
+            -Phase Prepare `
+            -BuildDirectory $env:USQUE_FLUTTER_ENGINE_ROOT `
+            -Jobs 2 `
+            -Python "${{ steps.python.outputs.python-path }}"
+          if ($LASTEXITCODE -ne 0) { throw "Engine Prepare phase failed." }
+
+      # Measure and save the prepare cache before any out/ directory exists, so
+      # release/test build outputs are never duplicated into this archive.
+      - name: Measure engine prepare cache size
+        id: measure_prepare
+        if: always()
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $bytes = 0L
+          $root = $env:USQUE_FLUTTER_ENGINE_ROOT
+          if (-not [string]::IsNullOrWhiteSpace($root)) {
+            $targets = @(
+              "${{ steps.engine_paths.outputs.engine-flutter }}",
+              "${{ steps.engine_paths.outputs.engine-depot }}",
+              "${{ steps.engine_paths.outputs.engine-prepared }}",
+              "${{ steps.engine_paths.outputs.engine-marker }}"
+            )
+            foreach ($target in $targets) {
+              if (Test-Path -LiteralPath $target) {
+                $sum = (Get-ChildItem -LiteralPath $target -Recurse -File -Force -ErrorAction SilentlyContinue |
+                  Measure-Object -Property Length -Sum).Sum
+                if ($null -ne $sum) { $bytes += [int64]$sum }
+              }
+            }
+          }
+          "size-bytes=$bytes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      # continue-on-error: a cache save failure must not abort the remaining
+      # verification gates; the next run simply rebuilds the missing cache.
+      - name: Save engine prepare cache
+        if: >-
+          always() &&
+          steps.engine_prepare.outcome == 'success' &&
+          steps.engine_prepare_cache.outputs.cache-hit != 'true' &&
+          fromJSON(steps.measure_prepare.outputs.size-bytes) > 0 &&
+          fromJSON(steps.measure_prepare.outputs.size-bytes) <= fromJSON(env.ENGINE_PREPARE_CACHE_MAX_BYTES)
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.engine_paths.outputs.engine-flutter }}
+            ${{ steps.engine_paths.outputs.engine-depot }}
+            ${{ steps.engine_paths.outputs.engine-prepared }}
+            ${{ steps.engine_paths.outputs.engine-marker }}
+          key: ${{ steps.engine_prepare_cache.outputs.cache-primary-key }}
+
+      # Release/test out caches are restored after Prepare so restored objects
+      # are not shadowed by a fresh source checkout. restore-keys may fall back
+      # to an earlier (possibly interrupted) run's intermediate objects; those
+      # still pass through verify-output below before any reuse.
+      - name: Restore engine release output cache
+        id: engine_release_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.engine_paths.outputs.engine-release-out }}
+            ${{ steps.engine_paths.outputs.engine-manifest-dir }}
+          key: fusiontun-engine-release-x64-v1-${{ steps.recipe.outputs.recipe-sha256 }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fusiontun-engine-release-x64-v1-${{ steps.recipe.outputs.recipe-sha256 }}-
+
+      - name: Restore engine test output cache
+        id: engine_test_cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.engine_paths.outputs.engine-test-out }}
+          key: fusiontun-engine-test-x64-v1-${{ steps.recipe.outputs.recipe-sha256 }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            fusiontun-engine-test-x64-v1-${{ steps.recipe.outputs.recipe-sha256 }}-
+
+      - name: Restore cached build manifest into engine root
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $root = $env:USQUE_FLUTTER_ENGINE_ROOT
+          if (-not [string]::IsNullOrWhiteSpace($root)) {
+            $manifest = Join-Path $root "engine-build-${{ env.FLUTTER_ARCH }}.json"
+            $staged = Join-Path $root "engine-manifest/engine-build-${{ env.FLUTTER_ARCH }}.json"
+            if (Test-Path -LiteralPath $staged -PathType Leaf) {
+              Copy-Item -LiteralPath $staged -Destination $manifest -Force
+            }
+          }
+
+      - name: Verify engine source identity and cached output
+        id: engine_output
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $root = $env:USQUE_FLUTTER_ENGINE_ROOT
+          $checkout = Join-Path $root "flutter"
+          $releaseOut = Join-Path $checkout "engine/src/out/host_release"
+          $manifest = Join-Path $root "engine-build-${{ env.FLUTTER_ARCH }}.json"
+          # Explicit source identity gate: runs even on a full cache hit.
+          python tool/flutter_windows_engine.py verify-source $checkout
+          if ($LASTEXITCODE -ne 0) { throw "Cached engine checkout fails source identity verification." }
+          $reused = "false"
+          if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+            $verifyOutputExit = 1
+            try {
+              python tool/flutter_windows_engine.py verify-output `
+                --output $releaseOut --build-manifest $manifest `
+                --architecture "${{ env.FLUTTER_ARCH }}"
+              $verifyOutputExit = $LASTEXITCODE
+            } catch {
+              $verifyOutputExit = 1
+            }
+            if ($verifyOutputExit -eq 0) {
+              $reused = "true"
+            } else {
+              # A manifest exists but verify-output rejected it: the cached output
+              # is stale, tampered or recorded without passing tests. Discard the
+              # restored out dirs and manifest so ninja cannot keep a bad output
+              # merely because its mtime is newer than the sources.
+              Remove-Item -LiteralPath $manifest -Force
+              $stagedManifest = Join-Path $root "engine-manifest/engine-build-${{ env.FLUTTER_ARCH }}.json"
+              if (Test-Path -LiteralPath $stagedManifest -PathType Leaf) {
+                Remove-Item -LiteralPath $stagedManifest -Force
+              }
+              $testOut = Join-Path $checkout "engine/src/out/host_debug_test"
+              foreach ($stale in @($releaseOut, $testOut)) {
+                if (Test-Path -LiteralPath $stale) {
+                  Remove-Item -LiteralPath $stale -Recurse -Force
+                }
+              }
+              Write-Output "Cached engine output failed verify-output; discarded stale out dirs and rebuilding."
+            }
+          }
+          # verify-output failing is an expected stale-cache result; do not let
+          # the GitHub pwsh wrapper fail the step on that LASTEXITCODE.
+          $global:LASTEXITCODE = 0
+          "reused=$reused" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Build engine release output and run engine tests
+        if: steps.engine_output.outputs.reused != 'true'
+        working-directory: ${{ github.workspace }}/src
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          # Only an explicitly public repository may use 4 jobs; private repos
+          # (the FusionTun case) stay at 2. Unknown/empty resolves to 2.
+          $isPrivate = "${{ github.event.repository.private }}"
+          $jobs = if ($isPrivate -eq "false") { 4 } else { 2 }
+          & ./tool/build_flutter_windows_engine.ps1 `
+            -Architecture "${{ env.FLUTTER_ARCH }}" `
+            -Phase Build `
+            -BuildDirectory $env:USQUE_FLUTTER_ENGINE_ROOT `
+            -Jobs $jobs -RunTests `
             -Python "${{ steps.python.outputs.python-path }}"
           if ($LASTEXITCODE -ne 0) { throw "Pinned Flutter Windows engine source build failed." }
+
+      - name: Stage engine build manifest for output cache
+        if: always()
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
+          $root = $env:USQUE_FLUTTER_ENGINE_ROOT
+          if (-not [string]::IsNullOrWhiteSpace($root)) {
+            $manifest = Join-Path $root "engine-build-${{ env.FLUTTER_ARCH }}.json"
+            $stagedDir = Join-Path $root "engine-manifest"
+            New-Item -ItemType Directory -Path $stagedDir -Force | Out-Null
+            if (Test-Path -LiteralPath $manifest -PathType Leaf) {
+              Copy-Item -LiteralPath $manifest `
+                -Destination (Join-Path $stagedDir "engine-build-${{ env.FLUTTER_ARCH }}.json") -Force
+            }
+          }
+
+      - name: Measure engine release output cache size
+        id: measure_release
+        if: always()
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $bytes = 0L
+          $root = $env:USQUE_FLUTTER_ENGINE_ROOT
+          if (-not [string]::IsNullOrWhiteSpace($root)) {
+            $targets = @(
+              "${{ steps.engine_paths.outputs.engine-release-out }}",
+              "${{ steps.engine_paths.outputs.engine-manifest-dir }}"
+            )
+            foreach ($target in $targets) {
+              if (Test-Path -LiteralPath $target) {
+                $sum = (Get-ChildItem -LiteralPath $target -Recurse -File -Force -ErrorAction SilentlyContinue |
+                  Measure-Object -Property Length -Sum).Sum
+                if ($null -ne $sum) { $bytes += [int64]$sum }
+              }
+            }
+          }
+          "size-bytes=$bytes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Measure engine test output cache size
+        id: measure_test
+        if: always()
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $bytes = 0L
+          $root = $env:USQUE_FLUTTER_ENGINE_ROOT
+          if (-not [string]::IsNullOrWhiteSpace($root)) {
+            $target = "${{ steps.engine_paths.outputs.engine-test-out }}"
+            if (Test-Path -LiteralPath $target) {
+              $sum = (Get-ChildItem -LiteralPath $target -Recurse -File -Force -ErrorAction SilentlyContinue |
+                Measure-Object -Property Length -Sum).Sum
+              if ($null -ne $sum) { $bytes += [int64]$sum }
+            }
+          }
+          "size-bytes=$bytes" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      # continue-on-error: a cache save failure must not abort the remaining
+      # verification gates; the next run simply rebuilds the missing cache.
+      - name: Save engine release output cache
+        if: >-
+          always() &&
+          steps.engine_output.outputs.reused != 'true' &&
+          fromJSON(steps.measure_release.outputs.size-bytes) > 0 &&
+          fromJSON(steps.measure_release.outputs.size-bytes) <= fromJSON(env.ENGINE_RELEASE_CACHE_MAX_BYTES)
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.engine_paths.outputs.engine-release-out }}
+            ${{ steps.engine_paths.outputs.engine-manifest-dir }}
+          key: ${{ steps.engine_release_cache.outputs.cache-primary-key }}
+
+      - name: Save engine test output cache
+        if: >-
+          always() &&
+          steps.engine_output.outputs.reused != 'true' &&
+          fromJSON(steps.measure_test.outputs.size-bytes) > 0 &&
+          fromJSON(steps.measure_test.outputs.size-bytes) <= fromJSON(env.ENGINE_TEST_CACHE_MAX_BYTES)
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ steps.engine_paths.outputs.engine-test-out }}
+          key: ${{ steps.engine_test_cache.outputs.cache-primary-key }}
 
       - name: Build Flutter Windows Release
         working-directory: ${{ github.workspace }}/src/apps/usque_gui
