@@ -177,66 +177,6 @@ jobs:
             }
           }
 
-          # Keep Windows startup cleanup compiling when the source archive still
-          # has the pre-fix bindings. The mutable bindings are required by the
-          # existing cancellation/shutdown calls; do not alter either call path.
-          $engineFile = Join-Path $srcDir "crates/usque-engine/src/lib.rs"
-          $engineText = [IO.File]::ReadAllText($engineFile)
-          $runtimeBinding = "Err((runtime, error)) => {"
-          $dataplaneBinding = "Err((dataplane, error)) => {"
-          $runtimeCount = [regex]::Matches($engineText, [regex]::Escape($runtimeBinding)).Count
-          $dataplaneCount = [regex]::Matches($engineText, [regex]::Escape($dataplaneBinding)).Count
-          $sourceFixState = "already-present"
-          if ($runtimeCount -eq 2 -and $dataplaneCount -eq 1) {
-            $engineText = $engineText.Replace($runtimeBinding, "Err((mut runtime, error)) => {")
-            $engineText = $engineText.Replace($dataplaneBinding, "Err((mut dataplane, error)) => {")
-            [IO.File]::WriteAllText($engineFile, $engineText, [Text.UTF8Encoding]::new($false))
-            $sourceFixState = "applied"
-          } elseif ($runtimeCount -ne 0 -or $dataplaneCount -ne 0) {
-            throw "Unexpected Windows runtime shutdown bindings in usque-engine; refusing a partial source patch."
-          }
-          $fixedRuntimeCount = [regex]::Matches($engineText, [regex]::Escape("Err((mut runtime, error)) => {")).Count
-          $fixedDataplaneCount = [regex]::Matches($engineText, [regex]::Escape("Err((mut dataplane, error)) => {")).Count
-          if ($fixedRuntimeCount -ne 2 -or $fixedDataplaneCount -ne 1) {
-            throw "Windows runtime shutdown binding fix did not verify: runtime=$fixedRuntimeCount, dataplane=$fixedDataplaneCount."
-          }
-
-          $windowsAgentFile = Join-Path $srcDir "crates/usque-engine/src/windows_agent.rs"
-          $windowsAgentText = [IO.File]::ReadAllText($windowsAgentFile)
-          $wireguardMissingPattern = '(?m)(^                source: usque_core::chain_exit::ChainSource::WireguardCustom,\r?\n                endpoint_override: None,\r?\n                proton_server_id: None,)(\r?\n)(?=                profile_id:)'
-          $wireguardFixedPattern = '(?m)^                source: usque_core::chain_exit::ChainSource::WireguardCustom,\r?\n                endpoint_override: None,\r?\n                proton_server_id: None,\r?\n                proton_direct: false,\r?\n                profile_id:'
-          $wireguardMissingCount = [regex]::Matches($windowsAgentText, $wireguardMissingPattern).Count
-          $wireguardFixedCount = [regex]::Matches($windowsAgentText, $wireguardFixedPattern).Count
-          if ($wireguardMissingCount -eq 1 -and $wireguardFixedCount -eq 0) {
-            $windowsAgentText = [regex]::Replace(
-              $windowsAgentText,
-              $wireguardMissingPattern,
-              '$1$2                proton_direct: false,$2'
-            )
-            [IO.File]::WriteAllText($windowsAgentFile, $windowsAgentText, [Text.UTF8Encoding]::new($false))
-          } elseif ($wireguardMissingCount -ne 0 -or $wireguardFixedCount -ne 1) {
-            throw "Unexpected WireGuard test ChainExitSettings proton_direct state: missing=$wireguardMissingCount, fixed=$wireguardFixedCount."
-          }
-
-          $replacementTestsFile = Join-Path $srcDir "crates/usque-engine/src/windows_agent/replacement/tests.rs"
-          $replacementTestsText = [IO.File]::ReadAllText($replacementTestsFile)
-          $httpMissingPattern = '(?m)(^        source: usque_core::chain_exit::ChainSource::HttpProxy,\r?\n        profile_id: Some\(Uuid::new_v4\(\)\),\r?\n        revision: Some\(Uuid::new_v4\(\)\),\r?\n        endpoint_override: None,\r?\n        proton_server_id: None,)(\r?\n)(?=    \}\);)'
-          $httpFixedPattern = '(?m)^        source: usque_core::chain_exit::ChainSource::HttpProxy,\r?\n        profile_id: Some\(Uuid::new_v4\(\)\),\r?\n        revision: Some\(Uuid::new_v4\(\)\),\r?\n        endpoint_override: None,\r?\n        proton_server_id: None,\r?\n        proton_direct: false,'
-          $httpMissingCount = [regex]::Matches($replacementTestsText, $httpMissingPattern).Count
-          $httpFixedCount = [regex]::Matches($replacementTestsText, $httpFixedPattern).Count
-          if ($httpMissingCount -eq 1 -and $httpFixedCount -eq 0) {
-            $replacementTestsText = [regex]::Replace(
-              $replacementTestsText,
-              $httpMissingPattern,
-              '$1$2        proton_direct: false,$2'
-            )
-            [IO.File]::WriteAllText($replacementTestsFile, $replacementTestsText, [Text.UTF8Encoding]::new($false))
-          } elseif ($httpMissingCount -ne 0 -or $httpFixedCount -ne 1) {
-            throw "Unexpected HTTP test ChainExitSettings proton_direct state: missing=$httpMissingCount, fixed=$httpFixedCount."
-          }
-
-          "source-fix-state=$sourceFixState" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-
           "SOURCE_COMMIT=$sourceCommit" | Out-File -FilePath $env:GITHUB_ENV -Append
           "source-commit=$sourceCommit" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           "short-sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
@@ -1063,7 +1003,6 @@ jobs:
           $summary += "# FusionTun Windows x64-v2 build"
           $summary += ""
           $summary += "- Source commit: " + $sourceCommit
-          $summary += "- Windows startup cleanup binding fix: " + "${{ steps.download.outputs.source-fix-state }}"
           $summary += "- Version: " + $version
           $summary += "- Package: FusionTun-windows-x64-" + $shortSha + ".zip"
           $summary += "- VM-only test-signed MSI: " + (Split-Path -Leaf $localMsi) + " (throwaway self-signed identity; NOT an official release; isolated VM use only)"
