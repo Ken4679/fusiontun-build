@@ -68,6 +68,11 @@ jobs:
     env:
       VARIANT: x64-v2
       RUST_TARGET: x86_64-pc-windows-msvc
+      # r12 test build only: opens the Windows chained WARP-WireGuard-UDP entry
+      # as an explicit "test / unverified" option (engine capability
+      # chain_warp_wireguard_unverified). Release builds must NOT set this;
+      # without it the Windows WG-UDP entries stay closed (fail-closed).
+      FUSIONTUN_WG_UDP_TEST_ENTRY: "1"
       FLUTTER_ARCH: x64
       WINTUN_ARCH: amd64
       PE_ARCH: x64
@@ -866,9 +871,6 @@ jobs:
             "target/${{ env.RUST_TARGET }}/release/usque-uninstall.exe" `
             $directory
           Copy-Item `
-            "target/${{ env.RUST_TARGET }}/release/usque-update.exe" `
-            $directory
-          Copy-Item `
             "third_party/wintun-0.14.1/wintun/bin/${{ env.WINTUN_ARCH }}/wintun.dll" `
             $directory
           $required = @(
@@ -876,7 +878,6 @@ jobs:
             "usque-engine.exe"
             "usque-agent.exe"
             "usque-uninstall.exe"
-            "usque-update.exe"
             "wintun.dll"
             "flutter_windows.dll"
             "data"
@@ -916,8 +917,10 @@ jobs:
           Copy-Item -LiteralPath $releaseDirectory -Destination $payload -Recurse
           Get-ChildItem -LiteralPath $payload -Recurse -Force -File -Filter "*.pdb" |
             Remove-Item -Force
-          Get-ChildItem -LiteralPath $payload -Recurse -Force -File -Filter "usque_zero_trust_test.exe" |
+          Get-ChildItem -LiteralPath $payload -Recurse -Force -File -Filter "*_test.exe" |
             Remove-Item -Force
+          Get-ChildItem -LiteralPath $payload -Recurse -Force -Directory -Filter "tests" |
+            Remove-Item -Recurse -Force
           $reparse = Get-ChildItem -LiteralPath $payload -Recurse -Force |
             Where-Object { ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 } |
             Select-Object -First 1
