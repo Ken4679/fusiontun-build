@@ -315,6 +315,7 @@ jobs:
         shell: pwsh
         run: |
           Set-StrictMode -Version Latest
+          $ErrorActionPreference = "Stop"
           $androidSdk = if (-not [string]::IsNullOrWhiteSpace($env:ANDROID_SDK_ROOT)) {
             $env:ANDROID_SDK_ROOT
           } else {
@@ -357,6 +358,8 @@ jobs:
       - name: Test Windows workspace through pinned helper
         working-directory: ${{ github.workspace }}/src
         shell: pwsh
+        env:
+          RUST_MIN_STACK: "8388608"
         run: ./tool/build_windows_rust_release.ps1 -Variant "${{ env.VARIANT }}" -CargoAction test
 
       - name: Save Cargo test cache
